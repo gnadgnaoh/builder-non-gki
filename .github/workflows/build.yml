@@ -201,7 +201,7 @@ jobs:
 
       - name: "Restore toolchains"
         id: toolchain-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/.toolchains
           key: ${{ steps.keys.outputs.toolchain }}
@@ -342,6 +342,14 @@ jobs:
             cd ..
           fi
 
+      # Saved right away, so a later failing step can't lose the download.
+      - name: "Save toolchains"
+        if: ${{ steps.toolchain-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.toolchains
+          key: ${{ steps.keys.outputs.toolchain }}
+
       - name: "Configure ccache"
         if: ${{ env.ccache == 'true' }}
         run: |
@@ -413,9 +421,21 @@ jobs:
         working-directory: ${{ env.KERNEL_DIR }}
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
+          ksu_repo: ${{ matrix.repos.kernelsu.repo }}
         if: ${{ env.kernelSU == 'true' }}
         run: |
           echo "" > .scmversion
+          # setup.sh only clones when ./KernelSU is missing. Some forks of it
+          # clone into another directory name, so clone the source ourselves:
+          # kernelsu.repo from the config, or else the repository that hosts
+          # setup.sh.
+          if [[ -z "$ksu_repo" && "$kernelSUsetupLink" =~ ^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/ ]]; then
+            ksu_repo="https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+          fi
+          if [[ -n "$ksu_repo" && ! -d KernelSU ]]; then
+            echo "KernelSU source: $ksu_repo"
+            git clone "$ksu_repo" KernelSU
+          fi
           curl -LSs "${{ env.kernelSUsetupLink }}" | bash -s ${{ env.kernelSUsetupArg }}
           KERNELSU_TYPE_ROOT_IMPL_VERSION=$(cd ${{ env.kernelSUsetupName }} && expr $(/usr/bin/git rev-list --count HEAD) + 10200)
           echo -e "\nKernelSU Type Root Implementation version: $KERNELSU_TYPE_ROOT_IMPL_VERSION\n"
