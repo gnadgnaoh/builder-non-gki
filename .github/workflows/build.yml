@@ -50,6 +50,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
   discussions: write
 
 jobs:
@@ -61,7 +62,7 @@ jobs:
       builddate: ${{ steps.generate-builddate.outputs.builddate }}
     steps:
       - name: "Checkout"
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
       - name: "Generate Matrix from config"
         id: generate-matrix
         run: |
@@ -141,6 +142,9 @@ jobs:
     env:
       RUN_NUMBER: ${{ github.run_number }}
       WORKSPACE: ${{ github.workspace }}
+      # Fixed source directory: every variant compiles with the same paths,
+      # so ccache entries can be shared between them.
+      KERNEL_DIR: kernel
 
       builddate: "${{ needs.Set-repos.outputs.builddate }}"
       output_image: ${{ matrix.repos.output_image  }}
@@ -172,21 +176,161 @@ jobs:
 
       ccache: ${{ matrix.repos.ccache }}
       additional_script_link: ${{ matrix.repos.additional_script_link }}
-      additional_post_script_link: ${{ matrix.repos.additional_script_post_link }}
+      additional_post_script_link: ${{ matrix.repos.additional_post_script_link }}
     steps:
-      - name: "Install prerequisites"
+      - name: "Compute cache keys"
+        id: keys
+        env:
+          toolchains: "${{ toJSON(matrix.repos.toolchains) }}"
+          params: "${{ toJSON(matrix.repos.params) }}"
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential bc gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            libssl-dev libfl-dev aria2 curl device-tree-compiler \
-            git ftp lftp libarchive-tools ccache python3 python3-pip \
-            zip unzip tar gzip bzip2 rar unrar binwalk libelf-dev \
-            checkinstall libncursesw5-dev libsqlite3-dev tk-dev \
-            libgdbm-dev libc6-dev libbz2-dev libffi-dev
-          if [[ "${{ env.use_python2 }}" == "true" ]]; then
-            aria2c --summary-interval=0 --console-log-level=info -x 16 -s 16 https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
-            tar -xvf Python-2.7.18.tgz
+          tc=$(printf '%s' "$toolchains" | jq -cS . | sha1sum | cut -c1-12)
+          flags=$(printf '%s' "$params" | jq -cS . | sha1sum | cut -c1-8)
+          name=$(printf '%s' "$KERNEL_NAME" | tr -c 'A-Za-z0-9._-' '_')
+          # Objects only depend on the toolchain and the make parameters;
+          # the variant part lets a branch find its own latest cache first.
+          base="kbuild-$KERNEL_DEVICE_VENDOR-$KERNEL_DEVICE-$tc-$flags"
+          {
+            echo "toolchain=toolchain-$tc"
+            echo "tc_hash=$tc"
+            echo "base=$base-"
+            echo "variant=$base-$name@"
+            echo "save=$base-$name@${{ github.run_id }}-${{ github.run_attempt }}"
+          } >> $GITHUB_OUTPUT
+          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
+
+      - name: "Restore toolchains"
+        id: toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.toolchains
+          key: ${{ steps.keys.outputs.toolchain }}
+
+      - name: "Restore ccache and ThinLTO cache"
+        if: ${{ env.ccache == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.ccache
+            ${{ env.OUT_DIR }}/.thinlto-cache
+          key: ${{ steps.keys.outputs.save }}
+          restore-keys: |
+            ${{ steps.keys.outputs.variant }}
+            ${{ steps.keys.outputs.base }}
+
+      - name: "Install prerequisites, clone sources and toolchains"
+        env:
+          toolchains: "${{ toJSON(matrix.repos.toolchains) }}"
+          anykernel: "${{ toJSON(matrix.repos.AnyKernel3) }}"
+          tc_hit: ${{ steps.toolchain-cache.outputs.cache-hit }}
+        run: |
+          set -o pipefail
+          mkdir -p logs .toolchains
+
+          # Only what the runner image lacks; apt-get update only if needed.
+          install_packages() {
+            # Same list as before; packages the runner already has are skipped.
+            local want="build-essential bc bison flex cpio lz4 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+              libssl-dev libfl-dev aria2 curl device-tree-compiler git ftp lftp libarchive-tools ccache
+              python3 python3-pip zip unzip tar gzip bzip2 rar unrar binwalk libelf-dev checkinstall
+              libncursesw5-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev" missing=""
+            for p in $want; do
+              dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || missing="$missing $p"
+            done
+            if [[ -n "$missing" ]]; then
+              echo "Installing:$missing"
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends $missing
+            fi
+          }
+
+          clone_kernel() {
+            git clone --recursive --depth=1 --shallow-submodules --single-branch -j "$(nproc)" \
+              --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$KERNEL_DIR"
+          }
+
+          clone_anykernel() {
+            [[ "$useAnykernel" == "true" ]] || return 0
+            git clone --recursive --depth=1 -j "$(nproc)" \
+              --branch "$(jq -r .branch <<< "$anykernel")" "$(jq -r .repo <<< "$anykernel")" AnyKernel3
+          }
+
+          fetch_toolchains() {
+            local n i name repo branch url file
+            n=$(jq 'length' <<< "$toolchains")
+            for ((i = 0; i < n; i++)); do
+              name=$(jq -r ".[$i].name" <<< "$toolchains")
+              repo=$(jq -r ".[$i].repo" <<< "$toolchains")
+              branch=$(jq -r ".[$i].branch" <<< "$toolchains")
+              url=$(jq -r ".[$i].url" <<< "$toolchains")
+              if [[ -d ".toolchains/$name" ]]; then
+                echo "$name: restored from cache"
+                continue
+              fi
+              if [[ -z "$url" || "$url" == "null" ]]; then
+                for attempt in 1 2 3; do
+                  git clone --recursive --depth=1 -j "$(nproc)" --branch "$branch" "$repo" ".toolchains/$name" && break
+                  [[ $attempt == 3 ]] && return 1
+                  rm -rf ".toolchains/$name"; sleep 5
+                done
+              else
+                file=".toolchains/${url##*/}"
+                for attempt in 1 2 3; do
+                  if command -v aria2c >/dev/null; then
+                    aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 -d .toolchains -o "${url##*/}" "$url" && break
+                  else
+                    curl -fL --retry 3 -o "$file" "$url" && break
+                  fi
+                  [[ $attempt == 3 ]] && return 1
+                  sleep 5
+                done
+                mkdir -p ".toolchains/$name"
+                case "$file" in
+                  *.zip) unzip -q -d ".toolchains/$name" "$file" ;;
+                  *.tar) tar xf "$file" -C ".toolchains/$name" ;;
+                  *.tar.gz|*.tgz) tar zxf "$file" -C ".toolchains/$name" ;;
+                  *.tar.xz) tar Jxf "$file" -C ".toolchains/$name" ;;
+                  *.rar)
+                    command -v unrar >/dev/null || sudo apt-get install -y -qq unrar
+                    unrar x "$file" ".toolchains/$name" ;;
+                  *) echo "Unknown file type: $file" ;;
+                esac
+                rm -f "$file"
+              fi
+            done
+          }
+
+          # Independent downloads run side by side.
+          install_packages > logs/apt.log 2>&1 & p_apt=$!
+          clone_kernel > logs/kernel.log 2>&1 & p_kernel=$!
+          clone_anykernel > logs/anykernel.log 2>&1 & p_ak=$!
+          wait $p_apt && r_apt=0 || r_apt=$?
+          # aria2 comes from the packages above, so toolchains go after them.
+          fetch_toolchains > logs/toolchains.log 2>&1 & p_tc=$!
+          wait $p_kernel && r_kernel=0 || r_kernel=$?
+          wait $p_ak && r_ak=0 || r_ak=$?
+          wait $p_tc && r_tc=0 || r_tc=$?
+          for l in apt kernel anykernel toolchains; do
+            echo "::group::$l"; cat logs/$l.log; echo "::endgroup::"
+          done
+          echo "apt=$r_apt kernel=$r_kernel anykernel=$r_ak toolchains=$r_tc (toolchain cache hit: ${tc_hit:-false})"
+          [[ $r_apt == 0 && $r_kernel == 0 && $r_ak == 0 && $r_tc == 0 ]] || exit 1
+          echo -e "\n ! Kernel is at commit: $(git -C "$KERNEL_DIR" rev-parse HEAD)\n"
+
+          # Toolchains live in .toolchains (cached); the configs refer to
+          # them as <name>/..., so link them into the workspace.
+          n=$(jq 'length' <<< "$toolchains")
+          for ((i = 0; i < n; i++)); do
+            name=$(jq -r ".[$i].name" <<< "$toolchains")
+            ln -sfn ".toolchains/$name" "$name"
+            jq -r ".[$i].binPath[] | tostring" <<< "$toolchains" | while read -r bin_path; do
+              echo "$WORKSPACE/$name/$bin_path" >> $GITHUB_PATH
+            done
+          done
+
+          if [[ "$use_python2" == "true" ]]; then
+            aria2c --summary-interval=0 --console-log-level=warn -x 16 -s 16 https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+            tar -xf Python-2.7.18.tgz
             cd Python-2.7.18
             ./configure
             make -j$(nproc)
@@ -197,102 +341,29 @@ jobs:
             sudo update-alternatives --install /usr/bin/python python /usr/bin/python3 2 || true
             cd ..
           fi
-      - name: "Create cache key from `repos`"
+
+      - name: "Configure ccache"
         if: ${{ env.ccache == 'true' }}
-        id: ccache_key
         run: |
-          ccache -o compression=false -o cache_dir=$HOME/.ccache
-          echo "CACHE_KEY=$(echo -n "${{ env.KERNEL_DEVICE_VENDOR }}-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}" | sha1sum | cut -c1-12)" >> $GITHUB_OUTPUT
-      - name: "Cache ccache files"
-        if: ${{ env.ccache == 'true' }}
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.ccache
-            ${{ env.OUT_DIR }}
-          key: ccache-${{ env.KERNEL_DEVICE_VENDOR }}-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}
-          restore-keys: |
-            ccache-${{ env.KERNEL_DEVICE_VENDOR }}-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}
-      - name: "Setup Anykernel3"
-        if: ${{ env.useAnykernel == 'true' }}
-        env:
-          params: "${{ toJSON(matrix.repos.AnyKernel3) }}"
-        run: |
-          ANYKERNEL_REPO=$(echo $params | jq -r ".repo")
-          ANYKERNEL_BRANCH=$(echo $params | jq -r ".branch")
-          git clone --recursive --depth=1 -j $(nproc) --branch $ANYKERNEL_BRANCH $ANYKERNEL_REPO AnyKernel3
-          echo "Setup Anykernel3 => ($ANYKERNEL_REPO)"
-      - name: "Clone kernel source => (${{ env.KERNEL_REPO }})"
-        run: |
-          git clone --recursive --depth=1 -j $(nproc) --branch $KERNEL_BRANCH $KERNEL_REPO $KERNEL_NAME
-          echo -e "\n ! Kernel is at commit: $(git -C $KERNEL_NAME rev-parse HEAD)\n"
-          echo "Clone kernel source => ($KERNEL_REPO)"
-      - name: "Get toolchains"
-        env:
-          toolchains: "${{ toJSON(matrix.repos.toolchains) }}"
-        run: |
-          toolchains_num="$(echo $toolchains | jq 'length')"
-          echo "There are $toolchains_num defined toolchains."
-          for ((i=0;i<toolchains_num;i++)); do
-            toolchain_name=$(echo $toolchains | jq -r ".[$i].name")
-            toolchain_repo=$(echo $toolchains | jq -r ".[$i].repo")
-            toolchain_branch=$(echo $toolchains | jq -r ".[$i].branch")
-            toolchain_url=$(echo $toolchains | jq -r ".[$i].url")
-
-            echo "Processing toolchain: $toolchain_name"
-
-            if [ -z "${toolchain_url:-}" ] || [ "$toolchain_url" = "null" ]; then
-              echo "Cloning $toolchain_repo (branch: $toolchain_branch)"
-              for attempt in {1..3}; do
-                git clone --recursive --depth=1 -j $(nproc) --branch "$toolchain_branch" "$toolchain_repo" "$toolchain_name" && break
-                echo "Retrying git clone ($attempt/3)..."
-                sleep 5
-                if [ "$attempt" -eq 3 ]; then
-                  echo "git clone failed after 3 attempts."
-                  exit 1
-                fi
-              done
-            else
-              echo "Downloading $toolchain_url"
-              filename="${toolchain_url##*/}"
-              for attempt in {1..3}; do
-                aria2c --summary-interval=0 --console-log-level=info -x 16 -s 16 -o "$filename" "$toolchain_url" && break
-                echo "Retrying aria2 ($attempt/3)..."
-                sleep 5
-                if [ "$attempt" -eq 3 ]; then
-                  echo "Download failed after 3 attempts."
-                  exit 1
-                fi
-              done
-              mkdir -p "$toolchain_name"
-              case "$filename" in
-                *.zip)
-                  unzip -d "$toolchain_name" "$filename"
-                  ;;
-                *.tar)
-                  tar xf "$filename" -C "$toolchain_name"
-                  ;;
-                *.tar.gz)
-                  tar zxf "$filename" -C "$toolchain_name"
-                  ;;
-                *.rar)
-                  unrar x "$filename" "$toolchain_name"
-                  ;;
-                *)
-                  echo "Unknown file type: $filename"
-                  ;;
-              esac
-            fi
-
-            jq -r ".[$i].binPath[] | tostring" <<< "$toolchains" | while read -r bin_path; do
-              echo "$WORKSPACE/$toolchain_name/$bin_path" >> $GITHUB_PATH
-            done
-          done
+          {
+            echo "CCACHE_BASEDIR=$WORKSPACE"
+            echo "CCACHE_NOHASHDIR=1"
+            # The toolchain is pinned by the cache key; hashing the compiler
+            # binary on every call would only cost time.
+            echo "CCACHE_COMPILERCHECK=string:${{ steps.keys.outputs.tc_hash }}"
+            echo "CCACHE_SLOPPINESS=include_file_ctime,include_file_mtime,time_macros,locale"
+            echo "CCACHE_MAXSIZE=1G"
+            echo "CCACHE_COMPRESS=1"
+          } >> $GITHUB_ENV
+          mkdir -p "$CCACHE_DIR"
+          ccache -z >/dev/null
+          du -sh "$CCACHE_DIR" "$OUT_DIR/.thinlto-cache" 2>/dev/null || true
 
       - name: "Set args"
         id: generate-args
         env:
           params: "${{ toJSON(matrix.repos.params) }}"
+          toolchains: "${{ toJSON(matrix.repos.toolchains) }}"
           THREAD: $(nproc --all)
         run: |
           echo "PATH Variable: $PATH"
@@ -339,7 +410,7 @@ jobs:
           export args=$args
       - name: "Integrate Kernel Root implementation"
         id: integrate-kernelsu-next
-        working-directory: ${{ env.KERNEL_NAME }}
+        working-directory: ${{ env.KERNEL_DIR }}
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
         if: ${{ env.kernelSU == 'true' }}
@@ -361,7 +432,7 @@ jobs:
             sed -i 's/ -dirty//g' setlocalversion
           fi
       - name: "Make defconfig"
-        working-directory: ${{ env.KERNEL_NAME }}
+        working-directory: ${{ env.KERNEL_DIR }}
         env:
           args: ${{ steps.generate-args.outputs.args }}
           arch: ${{ steps.generate-args.outputs.ARCH }}
@@ -377,26 +448,55 @@ jobs:
             make ${{ env.args }} ${{ env.DEFCONFIG_NAME }}
           fi
       - name: "Run Additional Script"
-        working-directory: ${{ env.KERNEL_NAME }}
+        working-directory: ${{ env.KERNEL_DIR }}
         if: ${{ env.additional_script_link != 'disabled' }}
         run: |
           curl -LSs "${{ env.additional_script_link }}" | bash
       - name: "Build kernel"
-        working-directory: ${{ env.KERNEL_NAME }}
+        id: build
+        working-directory: ${{ env.KERNEL_DIR }}
         env:
           args: ${{ steps.generate-args.outputs.args }}
         run: |
           echo "PATH Variable: $PATH"
           make ${{ env.args }} ${{ env.build_out }}
       - name: "Run Additional Script"
-        working-directory: ${{ env.KERNEL_NAME }}
+        working-directory: ${{ env.KERNEL_DIR }}
         if: ${{ env.additional_post_script_link != 'disabled' }}
         run: |
           curl -LSs "${{ env.additional_post_script_link }}" | bash
       - name: "Check ccache usage"
-        if: ${{ env.ccache == 'true' }}
+        if: ${{ always() && env.ccache == 'true' }}
         run: |
           ccache -s
+          du -sh "$CCACHE_DIR" "$OUT_DIR/.thinlto-cache" 2>/dev/null || true
+
+      # A cache key is never overwritten, so every run saves under a new key
+      # (run id) and the next run restores the newest one by prefix.
+      - name: "Save ccache and ThinLTO cache"
+        if: ${{ always() && env.ccache == 'true' && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.ccache
+            ${{ env.OUT_DIR }}/.thinlto-cache
+          key: ${{ steps.keys.outputs.save }}
+
+      - name: "Delete older caches of this variant"
+        if: ${{ always() && env.ccache == 'true' && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          prefix: ${{ steps.keys.outputs.variant }}
+          keep: ${{ steps.keys.outputs.save }}
+        run: |
+          gh api -X GET "repos/${{ github.repository }}/actions/caches" \
+            -f key="$prefix" -f ref="$GITHUB_REF" -F per_page=100 \
+            --jq ".actions_caches[] | select(.key != \"$keep\") | .id" |
+          while read -r id; do
+            echo "Deleting cache $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
+          done
       - name: "Push to out_kernel folder and download ramdisk"
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
