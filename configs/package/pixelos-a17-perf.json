@@ -3,11 +3,11 @@
     "kernelSource": {
       "device": "sweet",
       "vendor": "xiaomi",
-      "name": "sweet-pos-a17-perf",
+      "name": "sweet-pos-a17-qpr0-perf",
       "defconfig": "sweet_defconfig",
       "extraConfig": "",
       "repo": "https://github.com/gnadgnaoh/pos_kernel_xiaomi_sm6150",
-      "branch": "claude/a17-perf"
+      "branch": "claude/a17-qpr0-perf"
     },
     "output_image": "Image",
     "use_python2": false,
@@ -24,6 +24,11 @@
       "setupName": "KernelSU",
       "needPatch": false,
       "susfsLink": ""
+    },
+    "nomount": {
+      "enable": true,
+      "setupLink": "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh",
+      "setupArg": "6849f00a342b80338fb4398765f75f014dbcd557"
     },
     "toolchains": [
       {
@@ -76,11 +81,11 @@
     "kernelSource": {
       "device": "sweet",
       "vendor": "xiaomi",
-      "name": "sweet-pos-a17-perf-eevdf",
+      "name": "sweet-pos-a17-qpr0-eevdf",
       "defconfig": "sweet_defconfig",
       "extraConfig": "",
       "repo": "https://github.com/gnadgnaoh/pos_kernel_xiaomi_sm6150",
-      "branch": "claude/a17-perf-eevdf"
+      "branch": "claude/a17-qpr0-eevdf"
     },
     "output_image": "Image",
     "use_python2": false,
@@ -97,6 +102,11 @@
       "setupName": "KernelSU",
       "needPatch": false,
       "susfsLink": ""
+    },
+    "nomount": {
+      "enable": true,
+      "setupLink": "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh",
+      "setupArg": "6849f00a342b80338fb4398765f75f014dbcd557"
     },
     "toolchains": [
       {
@@ -149,11 +159,11 @@
     "kernelSource": {
       "device": "sweet",
       "vendor": "xiaomi",
-      "name": "sweet-pos-a17-perf-eevdf-dd",
+      "name": "sweet-pos-a17-qpr0-eevdf-dd",
       "defconfig": "sweet_defconfig",
       "extraConfig": "",
       "repo": "https://github.com/gnadgnaoh/pos_kernel_xiaomi_sm6150",
-      "branch": "claude/a17-perf-eevdf-dd"
+      "branch": "claude/a17-qpr0-eevdf-dd"
     },
     "output_image": "Image",
     "use_python2": false,
@@ -170,6 +180,11 @@
       "setupName": "KernelSU",
       "needPatch": false,
       "susfsLink": ""
+    },
+    "nomount": {
+      "enable": true,
+      "setupLink": "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh",
+      "setupArg": "6849f00a342b80338fb4398765f75f014dbcd557"
     },
     "toolchains": [
       {
