@@ -167,6 +167,10 @@ jobs:
       kernelSUneedPatch: ${{ matrix.repos.kernelsu.needPatch }}
       build_out: ${{ matrix.repos.params.build_out }}
 
+      nomount: ${{ matrix.repos.nomount.enable }}
+      nomountSetupLink: ${{ matrix.repos.nomount.setupLink }}
+      nomountSetupArg: ${{ matrix.repos.nomount.setupArg }}
+
       useKernelPatch: ${{ matrix.repos.kp.use }}
       kpKpimgLink: ${{ matrix.repos.kp.kpimg_link }}
       useAnykernel: ${{ matrix.repos.AnyKernel3.use }}
@@ -451,6 +455,39 @@ jobs:
             cd scripts
             sed -i 's/ -dirty//g' setlocalversion
           fi
+      - name: "Integrate NoMount"
+        working-directory: ${{ env.KERNEL_DIR }}
+        env:
+          arch: ${{ steps.generate-args.outputs.ARCH }}
+        if: ${{ env.nomount == 'true' }}
+        run: |
+          # NoMount's setup script clones the project into ./NoMount, links
+          # fs/nomount to its kernel/src and adds it to fs/Kconfig and
+          # fs/Makefile. With no argument it checks out the latest release
+          # tag; nomount.setupArg can name a tag, a branch or a commit instead.
+          # This runs before "Make defconfig" on purpose: a Kconfig symbol
+          # that only shows up after .config exists makes the build stop at
+          # a config prompt, which fails without a terminal.
+          link="${nomountSetupLink:-https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh}"
+          if [ -d fs/nomount ] && [ ! -L fs/nomount ]; then
+            echo "::error::fs/nomount is already in this kernel tree; drop it there or turn nomount off for this config"
+            exit 1
+          fi
+          curl -LSs "$link" | bash -s $nomountSetupArg
+          # Without pipefail a failed download looks like success, so check
+          # that the source really is in the tree now.
+          if [ ! -f fs/nomount/nomount.c ]; then
+            echo "::error::NoMount setup did not put fs/nomount/nomount.c in the tree"
+            exit 1
+          fi
+          # NOMOUNT defaults to y. Say so in the defconfig as well, so that a
+          # changed default upstream cannot turn it off quietly.
+          defconfig="arch/$arch/configs/$DEFCONFIG_NAME"
+          if [ -f "$defconfig" ] && ! grep -q '^CONFIG_NOMOUNT=' "$defconfig"; then
+            printf '\nCONFIG_NOMOUNT=y\n' >> "$defconfig"
+          fi
+          sed -i 's/ -dirty//g' scripts/setlocalversion
+          echo "NoMount: $(git -C NoMount describe --tags --always 2>/dev/null)"
       - name: "Make defconfig"
         working-directory: ${{ env.KERNEL_DIR }}
         env:
@@ -467,6 +504,17 @@ jobs:
             echo "PATH Variable: $PATH"
             make ${{ env.args }} ${{ env.DEFCONFIG_NAME }}
           fi
+      - name: "Check NoMount config"
+        working-directory: ${{ env.KERNEL_DIR }}
+        if: ${{ env.nomount == 'true' }}
+        run: |
+          # Stop here rather than ship an image without NoMount.
+          config="${OUT_DIR:+$OUT_DIR/}.config"
+          if ! grep -q '^CONFIG_NOMOUNT=y' "$config"; then
+            echo "::error::CONFIG_NOMOUNT=y is missing from $config after defconfig"
+            exit 1
+          fi
+          grep '^CONFIG_NOMOUNT' "$config"
       - name: "Run Additional Script"
         working-directory: ${{ env.KERNEL_DIR }}
         if: ${{ env.additional_script_link != 'disabled' }}
