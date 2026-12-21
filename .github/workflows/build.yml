@@ -47,6 +47,11 @@ on:
         options:
           - "true"
           - "false"
+      ksu_branch:
+        description: "KernelSU branch, tag or commit for this run only, in place of setupArg in the configs (e.g. nongki-staging). Leave blank to use the configs."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -161,7 +166,7 @@ jobs:
 
       kernelSU: ${{ matrix.repos.kernelsu.enable }}
       kernelSUsetupLink: ${{ matrix.repos.kernelsu.setupLink }}
-      kernelSUsetupArg: ${{ matrix.repos.kernelsu.setupArg }}
+      kernelSUsetupArg: ${{ github.event.inputs.ksu_branch || matrix.repos.kernelsu.setupArg }}
       kernelSUsetupName: ${{ matrix.repos.kernelsu.setupName }}
       kernelSUsusfsLink: ${{ matrix.repos.kernelsu.susfsLink }}
       kernelSUneedPatch: ${{ matrix.repos.kernelsu.needPatch }}
@@ -466,9 +471,14 @@ jobs:
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
           ksu_repo: ${{ matrix.repos.kernelsu.repo }}
+          ksu_branch: ${{ github.event.inputs.ksu_branch }}
         if: ${{ env.kernelSU == 'true' }}
         run: |
           echo "" > .scmversion
+          if [[ -n "$ksu_branch" && ! "$ksu_branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::ksu_branch '$ksu_branch' is not a branch, tag or commit name."
+            exit 1
+          fi
           # setup.sh only clones when ./KernelSU is missing. Some forks of it
           # clone into another directory name, so clone the source ourselves:
           # kernelsu.repo from the config, or else the repository that hosts
@@ -480,7 +490,20 @@ jobs:
             echo "KernelSU source: $ksu_repo"
             git clone "$ksu_repo" KernelSU
           fi
-          curl -LSs "${{ env.kernelSUsetupLink }}" | bash -s ${{ env.kernelSUsetupArg }}
+          curl -LSs "${{ env.kernelSUsetupLink }}" | bash -s $kernelSUsetupArg
+          # setup.sh stays on the default branch when the checkout fails, so
+          # make sure a ksu_branch given for this run is what got built.
+          if [[ -n "$ksu_branch" ]]; then
+            ksu_dir=${{ env.kernelSUsetupName }}
+            want=$(git -C "$ksu_dir" rev-parse -q --verify "origin/$ksu_branch^{commit}" ||
+              git -C "$ksu_dir" rev-parse -q --verify "$ksu_branch^{commit}" || true)
+            have=$(git -C "$ksu_dir" rev-parse HEAD)
+            if [[ "$have" != "$want" ]]; then
+              echo "::error::KernelSU is at ${have:0:12}, not at '$ksu_branch'."
+              exit 1
+            fi
+            echo "KernelSU from $ksu_branch (${have:0:12})" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           KERNELSU_TYPE_ROOT_IMPL_VERSION=$(cd ${{ env.kernelSUsetupName }} && expr $(/usr/bin/git rev-list --count HEAD) + 10200)
           echo -e "\nKernelSU Type Root Implementation version: $KERNELSU_TYPE_ROOT_IMPL_VERSION\n"
           echo -e "KERNELSU_TYPE_ROOT_IMPL_VERSION=$KERNELSU_TYPE_ROOT_IMPL_VERSION" >> $GITHUB_OUTPUT
