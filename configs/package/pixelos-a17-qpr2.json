@@ -19,8 +19,8 @@
     },
     "kernelsu": {
       "enable": true,
-      "setupLink": "https://raw.githubusercontent.com/gnadgnaoh/KernelSU/refs/heads/master/kernel/setup.sh",
-      "setupArg": "master",
+      "setupLink": "https://raw.githubusercontent.com/gnadgnaoh/KernelSU/refs/heads/nongki/kernel/setup.sh",
+      "setupArg": "nongki",
       "setupName": "KernelSU",
       "needPatch": false,
       "susfsLink": ""
@@ -97,8 +97,8 @@
     },
     "kernelsu": {
       "enable": true,
-      "setupLink": "https://raw.githubusercontent.com/gnadgnaoh/KernelSU/refs/heads/master/kernel/setup.sh",
-      "setupArg": "master",
+      "setupLink": "https://raw.githubusercontent.com/gnadgnaoh/KernelSU/refs/heads/nongki/kernel/setup.sh",
+      "setupArg": "nongki",
       "setupName": "KernelSU",
       "needPatch": false,
       "susfsLink": ""
