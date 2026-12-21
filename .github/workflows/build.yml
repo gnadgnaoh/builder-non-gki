@@ -211,6 +211,7 @@ jobs:
           key: ${{ steps.keys.outputs.toolchain }}
 
       - name: "Restore ccache and ThinLTO cache"
+        id: kbuild-cache
         if: ${{ env.ccache == 'true' }}
         uses: actions/cache/restore@v4
         with:
@@ -230,22 +231,46 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p logs .toolchains
+          : > logs/timing.txt
 
           # Only what the runner image lacks; apt-get update only if needed.
           install_packages() {
-            # Same list as before; packages the runner already has are skipped.
+            # Packages the runner already has are skipped. Nothing in this
+            # workflow uses ftp, lftp, bsdtar, rar or checkinstall (unrar is
+            # installed when a toolchain comes as a .rar), and the Python
+            # headers are only needed to build Python 2.
             local want="build-essential bc bison flex cpio lz4 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
-              libssl-dev libfl-dev aria2 curl device-tree-compiler git ftp lftp libarchive-tools ccache
-              python3 python3-pip zip unzip tar gzip bzip2 rar unrar binwalk libelf-dev checkinstall
-              libncursesw5-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev" missing=""
+              libssl-dev libfl-dev aria2 curl device-tree-compiler git ccache
+              python3 python3-pip zip unzip tar gzip bzip2 libelf-dev libc6-dev" missing=""
+            # binwalk only looks for the DTB offset here; its recommends
+            # (pyqtgraph, sleuthkit, unpackers) are many and never used.
+            local norec="binwalk" missing_norec=""
+            if [[ "$use_python2" == "true" ]]; then
+              want="$want libncursesw5-dev libsqlite3-dev tk-dev libgdbm-dev libbz2-dev libffi-dev"
+            fi
             for p in $want; do
               dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || missing="$missing $p"
             done
-            if [[ -n "$missing" ]]; then
-              echo "Installing:$missing"
+            for p in $norec; do
+              dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || missing_norec="$missing_norec $p"
+            done
+            if [[ -n "$missing$missing_norec" ]]; then
+              echo "Installing:$missing$missing_norec"
+              # Don't rebuild the man page index after installing.
+              sudo rm -f /var/lib/man-db/auto-update
               sudo apt-get update -qq
-              sudo apt-get install -y -qq $missing
+              [[ -z "$missing" ]] || sudo apt-get install -y -qq $missing
+              [[ -z "$missing_norec" ]] || sudo apt-get install -y -qq --no-install-recommends $missing_norec
             fi
+          }
+
+          # Runs a part and notes how long it took. The part is called plainly
+          # so that errexit still stops it at its first failing command; a
+          # part that fails leaves no time.
+          timed() {
+            local start=$SECONDS
+            "$@"
+            echo "$1: $((SECONDS - start))s" >> logs/timing.txt
           }
 
           clone_kernel() {
@@ -305,12 +330,12 @@ jobs:
           }
 
           # Independent downloads run side by side.
-          install_packages > logs/apt.log 2>&1 & p_apt=$!
-          clone_kernel > logs/kernel.log 2>&1 & p_kernel=$!
-          clone_anykernel > logs/anykernel.log 2>&1 & p_ak=$!
+          timed install_packages > logs/apt.log 2>&1 & p_apt=$!
+          timed clone_kernel > logs/kernel.log 2>&1 & p_kernel=$!
+          timed clone_anykernel > logs/anykernel.log 2>&1 & p_ak=$!
           wait $p_apt && r_apt=0 || r_apt=$?
           # aria2 comes from the packages above, so toolchains go after them.
-          fetch_toolchains > logs/toolchains.log 2>&1 & p_tc=$!
+          timed fetch_toolchains > logs/toolchains.log 2>&1 & p_tc=$!
           wait $p_kernel && r_kernel=0 || r_kernel=$?
           wait $p_ak && r_ak=0 || r_ak=$?
           wait $p_tc && r_tc=0 || r_tc=$?
@@ -318,6 +343,11 @@ jobs:
             echo "::group::$l"; cat logs/$l.log; echo "::endgroup::"
           done
           echo "apt=$r_apt kernel=$r_kernel anykernel=$r_ak toolchains=$r_tc (toolchain cache hit: ${tc_hit:-false})"
+          cat logs/timing.txt
+          {
+            echo "### $KERNEL_NAME"
+            echo "- setup: $(paste -sd ',' logs/timing.txt | sed 's/,/, /g')"
+          } >> "$GITHUB_STEP_SUMMARY"
           [[ $r_apt == 0 && $r_kernel == 0 && $r_ak == 0 && $r_tc == 0 ]] || exit 1
           echo -e "\n ! Kernel is at commit: $(git -C "$KERNEL_DIR" rev-parse HEAD)\n"
 
@@ -370,6 +400,16 @@ jobs:
           mkdir -p "$CCACHE_DIR"
           ccache -z >/dev/null
           du -sh "$CCACHE_DIR" "$OUT_DIR/.thinlto-cache" 2>/dev/null || true
+          # Nothing else ever shrinks the ThinLTO cache: unpacking the cache
+          # sets every access time to now, so lld's own week-old pruning
+          # never fires. Age the restored entries (6 days, still inside lld's
+          # week) and mark the time; lld refreshes the access time of each
+          # entry it reuses, so the others can be dropped after the build.
+          if [[ -d "$OUT_DIR/.thinlto-cache" ]]; then
+            find "$OUT_DIR/.thinlto-cache" -type f -name 'llvmcache-*' \
+              -exec touch -d "@$(( $(date +%s) - 6 * 86400 ))" {} +
+          fi
+          touch "$RUNNER_TEMP/thinlto.marker"
 
       - name: "Set args"
         id: generate-args
@@ -533,16 +573,48 @@ jobs:
         if: ${{ env.additional_post_script_link != 'disabled' }}
         run: |
           curl -LSs "${{ env.additional_post_script_link }}" | bash
+      - name: "Drop ThinLTO cache entries this build did not use"
+        if: ${{ env.ccache == 'true' && steps.build.outcome == 'success' }}
+        run: |
+          dir="$OUT_DIR/.thinlto-cache" marker="$RUNNER_TEMP/thinlto.marker"
+          [[ -d "$dir" && -f "$marker" ]] || exit 0
+          # Restored entries were aged before the build. Trust the access
+          # times only if this run shows that lld refreshed some of them.
+          reused=$(find "$dir" -type f -name 'llvmcache-*' ! -newer "$marker" -anewer "$marker" | wc -l)
+          unused=$(find "$dir" -type f -name 'llvmcache-*' ! -anewer "$marker" | wc -l)
+          if (( reused > 0 )); then
+            find "$dir" -type f -name 'llvmcache-*' ! -anewer "$marker" -delete
+            msg="ThinLTO cache: $reused entries reused, $unused unused ones dropped"
+          else
+            msg="ThinLTO cache: no reused entry seen, kept all $unused old entries"
+          fi
+          echo "$msg"
+          echo "- $msg" >> "$GITHUB_STEP_SUMMARY"
+
       - name: "Check ccache usage"
         if: ${{ always() && env.ccache == 'true' }}
+        env:
+          restored: ${{ steps.kbuild-cache.outputs.cache-matched-key }}
         run: |
           ccache -s
           du -sh "$CCACHE_DIR" "$OUT_DIR/.thinlto-cache" 2>/dev/null || true
+          {
+            echo "- cache restored from: ${restored:-nothing}"
+            ccache --print-stats | awk -F '\t' '
+              $1 == "direct_cache_hit" { d = $2 }
+              $1 == "preprocessed_cache_hit" { p = $2 }
+              $1 == "cache_miss" { m = $2 }
+              END { t = d + p + m; printf "- ccache: %d hits (%d direct, %d preprocessed), %d misses, %.1f%% hit\n", d + p, d, p, m, t ? 100 * (d + p) / t : 0 }'
+            echo "- sizes: ccache $(du -sh "$CCACHE_DIR" | cut -f1), ThinLTO $(du -sh "$OUT_DIR/.thinlto-cache" 2>/dev/null | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # A cache key is never overwritten, so every run saves under a new key
-      # (run id) and the next run restores the newest one by prefix.
+      # (run id) and the next run restores the newest one by prefix. A failed
+      # build is saved too when it started from a restored cache: it still
+      # holds everything it restored, plus the objects it compiled before
+      # stopping.
       - name: "Save ccache and ThinLTO cache"
-        if: ${{ always() && env.ccache == 'true' && steps.build.outcome == 'success' }}
+        if: ${{ always() && env.ccache == 'true' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.kbuild-cache.outputs.cache-matched-key != '')) }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -551,16 +623,29 @@ jobs:
           key: ${{ steps.keys.outputs.save }}
 
       - name: "Delete older caches of this variant"
-        if: ${{ always() && env.ccache == 'true' && steps.build.outcome == 'success' }}
+        if: ${{ always() && env.ccache == 'true' && (steps.build.outcome == 'success' || (steps.build.outcome == 'failure' && steps.kbuild-cache.outputs.cache-matched-key != '')) }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           prefix: ${{ steps.keys.outputs.variant }}
           keep: ${{ steps.keys.outputs.save }}
         run: |
-          gh api -X GET "repos/${{ github.repository }}/actions/caches" \
-            -f key="$prefix" -f ref="$GITHUB_REF" -F per_page=100 \
-            --jq ".actions_caches[] | select(.key != \"$keep\") | .id" |
+          list() {
+            gh api -X GET "repos/${{ github.repository }}/actions/caches" \
+              -f key="$prefix" -f ref="$GITHUB_REF" -F per_page=100 \
+              --jq '.actions_caches[] | "\(.id) \(.key)"'
+          }
+          # Only drop the older caches once the new one is really there.
+          for attempt in 1 2 3; do
+            caches=$(list)
+            grep -qxF -- "$keep" <<< "$(cut -d' ' -f2- <<< "$caches")" && break
+            if [[ $attempt == 3 ]]; then
+              echo "Cache $keep is not listed; keeping the older ones."
+              exit 0
+            fi
+            sleep 10
+          done
+          awk -v keep="$keep" '$2 != keep { print $1 }' <<< "$caches" |
           while read -r id; do
             echo "Deleting cache $id"
             gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
