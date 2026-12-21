@@ -28,7 +28,7 @@
     "nomount": {
       "enable": true,
       "setupLink": "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh",
-      "setupArg": "6849f00a342b80338fb4398765f75f014dbcd557"
+      "setupArg": ""
     },
     "toolchains": [
       {
