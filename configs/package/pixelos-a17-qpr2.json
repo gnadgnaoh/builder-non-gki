@@ -73,8 +73,8 @@
       "branch": "sweet"
     },
     "image": {
-      "use": false,
-      "imageUrl": ""
+      "use": true,
+      "imageUrl": "https://github.com/gnadgnaoh/boot-pos-a17/releases/download/1.0/a17-qpr2.img"
     }
   }
 ]
